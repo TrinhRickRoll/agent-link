@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""agent-link: a message channel between coding-agent CLIs running in Herdr panes.
+
+Messages travel as files under the channel dir; Herdr is used only to notify the
+peer (a short prompt pointing at the request file) and to wait for its turn to end.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
+CHANNEL_ROOT = Path(os.environ.get("AGENT_LINK_DIR", "/tmp/agent-link"))
+SETTLED = ("idle", "done", "blocked")
+NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+CONTEXT_TEMPLATE = """# Thread: {name}
+
+Shared context for every agent working on this task. Read it before the repo;
+trust what is recorded here instead of re-reading the same files.
+
+## Goal
+
+{goal}
+
+## Decisions (settled; do not relitigate without new evidence)
+
+-
+
+## Key files (path:lines - what matters there)
+
+-
+
+## Log (append-only; newest last; `- [agent] finding`)
+
+"""
+
+
+def die(msg, code=1):
+    print(f"agent-link: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def herdr(*args, check=True):
+    proc = subprocess.run([HERDR, *args], capture_output=True, text=True)
+    out = proc.stdout.strip()
+    try:
+        data = json.loads(out) if out else {}
+    except json.JSONDecodeError:
+        data = {"raw": out}
+    if check and (proc.returncode != 0 or "error" in data):
+        err = data.get("error") if isinstance(data, dict) else None
+        die(f"herdr {' '.join(args[:2])} failed: {err or proc.stderr.strip() or out}")
+    return data.get("result", data) if isinstance(data, dict) else data
+
+
+def read_text(target, lines):
+    """`herdr agent read` prints plain text, not JSON."""
+    proc = subprocess.run([HERDR, "agent", "read", target, "--source", "recent-unwrapped",
+                           "--lines", str(lines)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        die(f"herdr agent read failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    return proc.stdout
+
+
+def require_herdr():
+    if os.environ.get("HERDR_ENV") != "1":
+        die("not running inside a Herdr pane (HERDR_ENV != 1)")
+
+
+def self_pane():
+    return os.environ.get("HERDR_PANE_ID")
+
+
+def agents():
+    return herdr("agent", "list").get("agents", [])
+
+
+def label(a):
+    return a.get("name") or a["pane_id"]
+
+
+def resolve(target, include_self=False):
+    """Resolve a live agent name, pane id, or agent kind (e.g. 'codex')."""
+    me = self_pane()
+    live = [a for a in agents() if include_self or a["pane_id"] != me]
+    for key in ("name", "pane_id"):
+        hit = [a for a in live if a.get(key) == target]
+        if hit:
+            return hit[0]
+    by_kind = [a for a in live if a.get("agent") == target]
+    if not by_kind:
+        die(f"no live agent matches '{target}'. Run: agent-link peers")
+    if len(by_kind) > 1:
+        # Prefer the caller's tab, then workspace.
+        for scope in ("HERDR_TAB_ID", "HERDR_WORKSPACE_ID"):
+            key = "tab_id" if scope == "HERDR_TAB_ID" else "workspace_id"
+            near = [a for a in by_kind if a.get(key) == os.environ.get(scope)]
+            if len(near) == 1:
+                return near[0]
+        ids = ", ".join(label(a) for a in by_kind)
+        die(f"'{target}' is ambiguous ({ids}); pass a name or pane id")
+    return by_kind[0]
+
+
+def cmd_peers(args):
+    me = self_pane()
+    rows = [a for a in agents() if args.all or a["pane_id"] != me]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    for a in rows:
+        mark = "*" if a["pane_id"] == me else " "
+        print(f"{mark} {a['pane_id']:<8} {a.get('name') or '-':<14} {a.get('agent', '?'):<8} "
+              f"{a.get('agent_status', '?'):<8} {a.get('cwd', '')}")
+
+
+def cmd_spawn(args):
+    if args.name:
+        live = [a for a in agents() if a.get("name") == args.name]
+        if live:
+            a = live[0]
+            print(json.dumps({"name": args.name, "pane_id": a["pane_id"],
+                              "kind": a.get("agent"), "reused": True}))
+            return
+    split = ["pane", "split", "--current", "--direction", args.direction, "--no-focus"]
+    if args.ratio:
+        split += ["--ratio", str(args.ratio)]
+    split += ["--cwd", args.cwd or os.getcwd()]
+    res = herdr(*split)
+    pane = (res.get("pane") or {}).get("pane_id") or res.get("pane_id")
+    if not pane:
+        die(f"could not read new pane id from: {json.dumps(res)}")
+    name = args.name or f"{args.kind}-{uuid.uuid4().hex[:4]}"
+    start = ["agent", "start", name, "--kind", args.kind, "--pane", pane,
+             "--timeout", str(args.timeout * 1000)]
+    if args.agent_args:
+        start += ["--", *args.agent_args]
+    herdr(*start)
+    print(json.dumps({"name": name, "pane_id": pane, "kind": args.kind, "reused": False}))
+
+
+def thread_dir(name):
+    if not NAME_RE.match(name):
+        die(f"invalid thread name '{name}' (use [a-z][a-z0-9_-]{{0,31}})")
+    return CHANNEL_ROOT / "threads" / name
+
+
+def cmd_thread(args):
+    if args.action == "list":
+        root = CHANNEL_ROOT / "threads"
+        for d in sorted(root.iterdir()) if root.exists() else []:
+            print(d.name)
+        return
+    tdir = thread_dir(args.name)
+    ctx = tdir / "context.md"
+    if args.action == "new":
+        if ctx.exists():
+            die(f"thread exists: {ctx}")
+        tdir.mkdir(parents=True, exist_ok=True)
+        goal = (read_message(args) if (args.message or args.file) else "(fill in)").strip()
+        ctx.write_text(CONTEXT_TEMPLATE.format(name=args.name, goal=goal))
+        print(ctx)
+    elif args.action == "path":
+        print(ctx)
+    elif args.action == "show":
+        if not ctx.exists():
+            die(f"no such thread: {args.name}")
+        print(ctx.read_text())
+
+
+def read_message(args):
+    if args.message:
+        return args.message
+    if args.file:
+        return Path(args.file).read_text()
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    die("provide the message with -m TEXT, -f FILE, or stdin")
+
+
+def sender_label():
+    me = self_pane()
+    for a in agents():
+        if a["pane_id"] == me:
+            return f"{a.get('agent', 'agent')} ({label(a)})"
+    return me or "unknown"
+
+
+def cmd_send(args):
+    peer = resolve(args.target)
+    body = read_message(args).strip()
+    msg_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    shared = ""
+    if args.thread:
+        ctx = thread_dir(args.thread) / "context.md"
+        if not ctx.exists():
+            die(f"no such thread '{args.thread}'; create it: agent-link thread new {args.thread} -m GOAL")
+        msg_id = f"{args.thread}/{msg_id}"
+        shared = (
+            f"## Shared context (read first)\n\n"
+            f"Thread `{args.thread}`: `{ctx}`. Read it before exploring the repo and rely on its "
+            f"Decisions and Key files instead of re-reading them unless you need more detail. "
+            f"Before you write the reply, append your new durable findings (max ~10 bullets, "
+            f"with path:line refs) to its Log section; do not rewrite other sections.\n\n"
+        )
+    box = (CHANNEL_ROOT / "threads" / msg_id.replace("/", "/msgs/", 1)) if args.thread \
+        else CHANNEL_ROOT / msg_id
+    box.mkdir(parents=True, exist_ok=True)
+    request, reply = box / "request.md", box / "reply.md"
+    me = self_pane()
+    request.write_text(
+        f"# agent-link message {msg_id}\n\n"
+        f"- From: {sender_label()}\n- Sender pane: {me}\n- Working dir: {os.getcwd()}\n\n"
+        f"{shared}"
+        f"## Request\n\n{body}\n\n"
+        f"## How to reply\n\n"
+        f"Write your complete answer as markdown to `{reply}` (create the file). "
+        f"That file is the only thing the sender reads, so put the full result there, "
+        f"not just in your chat output. Do not edit this request file.\n"
+    )
+    notice = (f"[agent-link] New message {msg_id} from {sender_label()}. "
+              f"Read {request} and do what it asks, then write your full reply to {reply}.")
+    if args.no_reply:
+        notice = (f"[agent-link] New message {msg_id} from {sender_label()}. "
+                  f"Read {request} and do what it asks. No reply file is needed.")
+    target = label(peer)
+    prompt = ["agent", "prompt", target, notice]
+    if not args.wait:
+        herdr(*prompt)
+        print(json.dumps({"id": msg_id, "peer": target, "request": str(request), "reply": str(reply)}))
+        return
+    herdr(*prompt, "--wait", "--timeout", str(args.timeout * 1000))
+    finish(msg_id, target, args)
+
+
+def msg_box(msg_id):
+    if "/" in msg_id:
+        thread, mid = msg_id.split("/", 1)
+        return thread_dir(thread) / "msgs" / mid
+    return CHANNEL_ROOT / msg_id
+
+
+def finish(msg_id, target, args):
+    reply = msg_box(msg_id) / "reply.md"
+    deadline = time.time() + args.timeout
+    while True:
+        status = herdr("agent", "get", target).get("agent", {})
+        state = status.get("agent_status") if isinstance(status, dict) else None
+        if reply.exists() and state in SETTLED:
+            print(reply.read_text())
+            return
+        if state == "blocked":
+            die(f"{target} is blocked on an approval/question. Inspect with: agent-link read {target}", 3)
+        if state in SETTLED and not reply.exists():
+            # Agent finished its turn without writing the reply file; surface its screen.
+            print(f"(no reply file at {reply}; last output of {target} follows)\n")
+            print(read_text(target, args.lines))
+            return
+        if time.time() > deadline:
+            die(f"timed out waiting for {target}; resume with: agent-link wait {msg_id} {target}", 4)
+        herdr("agent", "wait", target, "--timeout", "15000", check=False)
+        time.sleep(1)
+
+
+def cmd_wait(args):
+    finish(args.id, label(resolve(args.target)), args)
+
+
+def cmd_read(args):
+    print(read_text(label(resolve(args.target)), args.lines))
+
+
+def cmd_close(args):
+    peer = resolve(args.target)
+    if peer["pane_id"] == self_pane():
+        die("refusing to close the calling pane")
+    herdr("pane", "close", peer["pane_id"])
+    print(json.dumps({"closed": peer["pane_id"]}))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="agent-link", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("peers", help="list live agents in Herdr")
+    s.add_argument("--all", action="store_true", help="include the calling agent")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_peers)
+
+    s = sub.add_parser("spawn", help="split the current pane and start an agent in it")
+    s.add_argument("--kind", required=True, help="herdr agent kind, e.g. codex, claude, agy")
+    s.add_argument("--name", help="agent name (default: <kind>-xxxx)")
+    s.add_argument("--direction", choices=["right", "down"], default="down")
+    s.add_argument("--ratio", type=float)
+    s.add_argument("--cwd")
+    s.add_argument("--timeout", type=int, default=60, help="seconds to wait for readiness")
+    s.add_argument("agent_args", nargs="*", help="extra args after --, passed to the agent")
+    s.set_defaults(fn=cmd_spawn)
+
+    for name, fn, hlp in (("send", cmd_send, "send a message (file-backed) to a peer"),):
+        s = sub.add_parser(name, help=hlp)
+        s.add_argument("target", help="agent name, pane id, or kind (codex, agy, claude...)")
+        s.add_argument("-m", "--message")
+        s.add_argument("-f", "--file")
+        s.add_argument("--wait", action="store_true", help="block until the peer replies")
+        s.add_argument("--thread", help="attach a shared context thread (see: agent-link thread)")
+        s.add_argument("--no-reply", action="store_true", help="fire-and-forget instruction")
+        s.add_argument("--timeout", type=int, default=1800, help="seconds (default 1800)")
+        s.add_argument("--lines", type=int, default=120)
+        s.set_defaults(fn=fn)
+
+    s = sub.add_parser("thread", help="shared context threads: new|show|path|list")
+    s.add_argument("action", choices=["new", "show", "path", "list"])
+    s.add_argument("name", nargs="?", default="")
+    s.add_argument("-m", "--message", help="goal text for 'new'")
+    s.add_argument("-f", "--file", help="goal file for 'new'")
+    s.set_defaults(fn=cmd_thread)
+
+    s = sub.add_parser("wait", help="wait for the reply to an earlier message")
+    s.add_argument("id")
+    s.add_argument("target")
+    s.add_argument("--timeout", type=int, default=1800)
+    s.add_argument("--lines", type=int, default=120)
+    s.set_defaults(fn=cmd_wait)
+
+    s = sub.add_parser("read", help="show a peer's recent terminal output")
+    s.add_argument("target")
+    s.add_argument("--lines", type=int, default=120)
+    s.set_defaults(fn=cmd_read)
+
+    s = sub.add_parser("close", help="close a peer's pane (e.g. one you spawned)")
+    s.add_argument("target")
+    s.set_defaults(fn=cmd_close)
+
+    args = p.parse_args()
+    if args.cmd == "thread":
+        if args.action != "list" and not args.name:
+            die("thread name required")
+        return args.fn(args)  # file-only; works without Herdr
+    require_herdr()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
