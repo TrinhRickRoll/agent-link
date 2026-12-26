@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """agent-link: a message channel between coding-agent CLIs running in Herdr panes.
 
-Messages travel as files under the channel dir; Herdr is used only to notify the
-peer (a short prompt pointing at the request file) and to wait for its turn to end.
+Messages travel as files under the channel dir; Herdr is used to notify peers and
+manage visible worker panes. Durable task state and project-scoped memories live
+in a local SQLite + FTS5 database outside repos and /tmp.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -14,38 +17,159 @@ import time
 import uuid
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import roadmap
+import memory_store as ms  # noqa: E402
+
 HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
 CHANNEL_ROOT = Path(os.environ.get("AGENT_LINK_DIR", "/tmp/agent-link"))
-SETTLED = ("idle", "done", "blocked")
+SETTLED = ("idle", "done")
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+DEFAULT_CONTEXT_LIMIT = 5
+DEFAULT_CONTEXT_CHARS = 4000
+TRUST_PROMPT_RE = re.compile(
+    r"(?i)("
+    r"do you trust (?:the files in |the contents of )?this (?:folder|directory|workspace|project)"
+    r"|trust the files in this folder"
+    r"|trust (?:this|the) (?:folder|directory|workspace|project)\?"
+    r"|workspace trust"
+    r"|quick safety check"
+    r")"
+)
+ROLE_DEFAULT_KIND = {
+    "scout": "agy",
+    "planner": "agy",
+    "coder": "agy",
+    "executor": "agy",
+    "plan-reviewer": "codex",
+    "reviewer": "codex",
+    "tester": "codex",
+}
+
 CONTEXT_TEMPLATE = """# Thread: {name}
 
-Shared context for every agent working on this task. Read it before the repo;
-trust what is recorded here instead of re-reading the same files.
+Shared task context (coordinator-curated). Active user instructions and current
+repository files take precedence over notes recorded here. Verify stale or
+conflicting entries against the current checkout.
 
 ## Goal
 
 {goal}
 
-## Decisions (settled; do not relitigate without new evidence)
+## Decisions (accepted)
 
--
+{decisions}
 
 ## Key files (path:lines - what matters there)
 
--
+{key_files}
 
-## Log (append-only; newest last; `- [agent] finding`)
+## Progress
 
+{progress}
+
+## Open questions
+
+{open_questions}
 """
 
 
-def die(msg, code=1):
+def die(msg: str, code: int = 1) -> None:
     print(f"agent-link: {msg}", file=sys.stderr)
     sys.exit(code)
 
 
-def herdr(*args, check=True):
+def warn(msg: str) -> None:
+    print(f"agent-link: warning: {msg}", file=sys.stderr)
+
+
+def get_store() -> ms.MemoryStore | None:
+    try:
+        return ms.MemoryStore()
+    except Exception as exc:
+        warn(f"memory DB unavailable (degraded mode): {exc}")
+        return None
+
+
+def pending_fallback_path() -> Path:
+    db = ms.default_db_path()
+    ms.ensure_private_dir(db.parent)
+    return db.parent / "pending_captures.jsonl"
+
+
+def append_fallback_capture(record: dict) -> None:
+    p = pending_fallback_path()
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+    ms.ensure_private_file(p)
+
+
+def fallback_capture_count(repo_root: str | None = None, task_id: str | None = None) -> int:
+    p = pending_fallback_path()
+    if not p.exists():
+        return 0
+    count = 0
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            count += 1
+            continue
+        if repo_root and rec.get("repo_root") != repo_root:
+            continue
+        if task_id and rec.get("task_id") != task_id:
+            continue
+        count += 1
+    return count
+
+
+def flush_fallback_captures(store: ms.MemoryStore, repo_root: str, task_id: str | None = None) -> dict:
+    p = pending_fallback_path()
+    if not p.exists():
+        return {"flushed": 0, "failed": 0}
+    kept: list[str] = []
+    flushed = 0
+    failed = 0
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            kept.append(line)
+            failed += 1
+            continue
+        if rec.get("repo_root") != repo_root or (task_id and rec.get("task_id") != task_id):
+            kept.append(line)
+            continue
+        try:
+            store.capture_reply(
+                repo_root=rec["repo_root"],
+                task_id=rec["task_id"],
+                source_msg_id=rec["source_msg_id"],
+                reply_text=rec["reply_text"],
+                author=rec.get("author", "unknown"),
+                branch=rec.get("branch", ""),
+                revision=rec.get("revision", ""),
+            )
+            flushed += 1
+        except Exception:
+            kept.append(line)
+            failed += 1
+    if kept:
+        p.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        ms.ensure_private_file(p)
+    else:
+        p.unlink(missing_ok=True)
+    return {"flushed": flushed, "failed": failed}
+
+
+def herdr(*args: str, check: bool = True):
     proc = subprocess.run([HERDR, *args], capture_output=True, text=True)
     out = proc.stdout.strip()
     try:
@@ -58,33 +182,39 @@ def herdr(*args, check=True):
     return data.get("result", data) if isinstance(data, dict) else data
 
 
-def read_text(target, lines):
+def read_text(target: str, lines: int) -> str:
     """`herdr agent read` prints plain text, not JSON."""
-    proc = subprocess.run([HERDR, "agent", "read", target, "--source", "recent-unwrapped",
-                           "--lines", str(lines)], capture_output=True, text=True)
+    proc = subprocess.run(
+        [HERDR, "agent", "read", target, "--source", "recent-unwrapped", "--lines", str(lines)],
+        capture_output=True,
+        text=True,
+    )
     if proc.returncode != 0:
         die(f"herdr agent read failed: {proc.stderr.strip() or proc.stdout.strip()}")
     return proc.stdout
 
 
-def require_herdr():
+def require_herdr() -> None:
     if os.environ.get("HERDR_ENV") != "1":
-        die("not running inside a Herdr pane (HERDR_ENV != 1)")
+        die(
+            "Herdr is unavailable (HERDR_ENV != 1). Visible worker panes are required; "
+            "pausing dispatch instead of falling back to hidden agents."
+        )
 
 
-def self_pane():
+def self_pane() -> str | None:
     return os.environ.get("HERDR_PANE_ID")
 
 
-def agents():
+def agents() -> list[dict]:
     return herdr("agent", "list").get("agents", [])
 
 
-def label(a):
+def label(a: dict) -> str:
     return a.get("name") or a["pane_id"]
 
 
-def resolve(target, include_self=False):
+def resolve(target: str, include_self: bool = False) -> dict:
     """Resolve a live agent name, pane id, or agent kind (e.g. 'codex')."""
     me = self_pane()
     live = [a for a in agents() if include_self or a["pane_id"] != me]
@@ -96,7 +226,6 @@ def resolve(target, include_self=False):
     if not by_kind:
         die(f"no live agent matches '{target}'. Run: agent-link peers")
     if len(by_kind) > 1:
-        # Prefer the caller's tab, then workspace.
         for scope in ("HERDR_TAB_ID", "HERDR_WORKSPACE_ID"):
             key = "tab_id" if scope == "HERDR_TAB_ID" else "workspace_id"
             near = [a for a in by_kind if a.get(key) == os.environ.get(scope)]
@@ -107,7 +236,207 @@ def resolve(target, include_self=False):
     return by_kind[0]
 
 
-def cmd_peers(args):
+def _format_bullets(items: list[str]) -> str:
+    cleaned = [i.strip() for i in items if i and i.strip() and i.strip() != "-"]
+    return "\n".join(f"- {i}" for i in cleaned) if cleaned else "-"
+
+
+def render_context_md(task_id: str, task: dict, memories: list[dict] | None = None) -> str:
+    decisions = list(task.get("decisions") or [])
+    key_files = list(task.get("key_files") or [])
+    progress = list(task.get("progress") or [])
+    open_q = list(task.get("open_questions") or [])
+    for m in memories or []:
+        t = m.get("type")
+        s = m.get("summary", "").strip()
+        if not s:
+            continue
+        if t == "decision" and s not in decisions:
+            decisions.append(s)
+        elif t == "key_file" and s not in key_files:
+            key_files.append(s)
+        elif t == "progress" and s not in progress:
+            progress.append(s)
+        elif t == "open_question" and s not in open_q:
+            open_q.append(s)
+        elif t == "proposal":
+            note = f"[proposed] {s}"
+            if note not in open_q:
+                open_q.append(note)
+    return CONTEXT_TEMPLATE.format(
+        name=task_id,
+        goal=task.get("goal") or "(fill in)",
+        decisions=_format_bullets(decisions),
+        key_files=_format_bullets(key_files),
+        progress=_format_bullets(progress),
+        open_questions=_format_bullets(open_q),
+    )
+
+
+def _parse_context_md(text: str) -> dict[str, list[str] | str]:
+    goal_lines = ms._extract_section(text, ("goal",))
+    decisions = ms._extract_section(text, ("decisions",))
+    key_files = ms._extract_section(text, ("key files",))
+    progress = ms._extract_section(text, ("progress", "log"))
+    open_q = ms._extract_section(text, ("open questions", "unresolved"))
+    return {
+        "goal": " ".join(goal_lines).strip(),
+        "decisions": decisions,
+        "key_files": key_files,
+        "progress": progress,
+        "open_questions": open_q,
+    }
+
+
+def _merge_lists(existing: list[str], local: list[str]) -> list[str]:
+    merged = list(existing)
+    for item in local:
+        s = item.strip()
+        if s and s not in merged:
+            merged.append(s)
+    return merged
+
+
+def _worker_matches_repo(agent_row: dict, target_repo: str) -> bool:
+    cwd = agent_row.get("cwd") or ""
+    if not cwd:
+        return True
+    try:
+        return ms.canonical_repo_root(cwd) == target_repo
+    except Exception:
+        return Path(cwd).resolve() == Path(target_repo).resolve()
+
+
+def _resolve_spawn_kind(
+    role: str, requested_kind: str | None, override_kind: bool
+) -> tuple[str, bool]:
+    """Resolve agent kind from built-in role defaults and enforce override rules."""
+    default_kind = ROLE_DEFAULT_KIND.get(roadmap.base_role(role))
+    if override_kind and not requested_kind:
+        die("--override-kind requires an explicit --kind.")
+    if default_kind is not None:
+        if not requested_kind:
+            return default_kind, False
+        if requested_kind != default_kind:
+            if not override_kind:
+                die(
+                    f"role '{role}' defaults to kind '{default_kind}', not '{requested_kind}'. "
+                    f"Pass --override-kind with --kind {requested_kind} to override."
+                )
+            return requested_kind, True
+        return requested_kind, False
+    if not requested_kind:
+        if role:
+            die(f"unknown role '{role}'; pass --kind explicitly.")
+        die("--kind is required when --role is not a built-in role.")
+    return requested_kind, False
+
+
+def _safe_read_text(target: str, lines: int = 40) -> str:
+    proc = subprocess.run(
+        [HERDR, "agent", "read", target, "--source", "recent-unwrapped", "--lines", str(lines)],
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def check_ready(peer: dict) -> str:
+    """Verify a peer is ready for prompts and not waiting on a trust/approval prompt.
+
+    Never accepts trust or approval prompts automatically. Returns the peer's
+    current agent_status string when ready; exits with code 3 otherwise.
+    """
+    target = label(peer)
+    pane_id = peer.get("pane_id", "?")
+    state = peer.get("agent_status")
+    screen = _safe_read_text(pane_id, 12)
+    if screen and TRUST_PROMPT_RE.search(screen):
+        die(
+            f"worker '{target}' ({pane_id}) is waiting on a folder/workspace trust prompt. "
+            f"Check {peer.get('cwd') or 'the displayed path'} in the pane before deciding. "
+            f"Inspect with: agent-link read {target}",
+            3,
+        )
+    if state == "blocked":
+        die(
+            f"worker '{target}' ({pane_id}) is blocked on an approval/question. "
+            f"Inspect with: agent-link read {target}",
+            3,
+        )
+    if state not in ("idle", "done", "working"):
+        die(
+            f"worker '{target}' ({pane_id}) is not ready (status={state or 'unknown'}). "
+            f"Inspect with: agent-link read {target}",
+            3,
+        )
+    return state
+
+
+def _choose_auto_split(
+    repo_root: str, task_id: str, store: ms.MemoryStore | None
+) -> tuple[str | None, str]:
+    """Pick the largest suitable coordinator or same-task owned pane and split direction.
+
+    Returns (pane_id_or_None_for_current, "right"|"down").
+    Falls back to (None, "down") if layout geometry is unavailable.
+    """
+    res = herdr("pane", "layout", "--current", check=False)
+    if not isinstance(res, dict) or "error" in res:
+        return None, "down"
+    layout = res.get("layout") if isinstance(res.get("layout"), dict) else res
+    panes = layout.get("panes")
+    if not isinstance(panes, list) or not panes:
+        return None, "down"
+
+    me = self_pane() or layout.get("focused_pane_id")
+    eligible: set[str] = set()
+    if me:
+        eligible.add(me)
+    if store and task_id:
+        for w in store.list_workers(repo_root, task_id=task_id, active_only=True):
+            if w.get("created_by_task") and w.get("pane_id"):
+                eligible.add(w["pane_id"])
+
+    best_pane: str | None = None
+    best_key: tuple[int, int, int] | None = None
+    best_rect: dict | None = None
+    for p in panes:
+        if not isinstance(p, dict):
+            continue
+        pid = p.get("pane_id")
+        rect = p.get("rect")
+        if not pid or not isinstance(rect, dict):
+            continue
+        if eligible and pid not in eligible:
+            continue
+        try:
+            w = int(rect["width"])
+            h = int(rect["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w < 40 or h < 10 or (w < 80 and h < 20):
+            continue
+        area = w * h
+        key = (area, 1 if pid == me else 0, w)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_pane = pid
+            best_rect = rect
+
+    if not best_pane or not best_rect:
+        die("No eligible pane can fit two 40x10 terminals. Enlarge the tab or choose an explicit split.")
+    w = int(best_rect["width"])
+    h = int(best_rect["height"])
+    # Terminal cells are roughly 2x taller than wide, so split right when w >= 2 * h.
+    direction = "right" if w >= 80 and (h < 20 or w >= h * 2) else "down"
+    return (None if best_pane == self_pane() else best_pane), direction
+
+
+# ------------------------------------------------------------------ commands
+
+
+def cmd_peers(args) -> None:
     me = self_pane()
     rows = [a for a in agents() if args.all or a["pane_id"] != me]
     if args.json:
@@ -115,42 +444,200 @@ def cmd_peers(args):
         return
     for a in rows:
         mark = "*" if a["pane_id"] == me else " "
-        print(f"{mark} {a['pane_id']:<8} {a.get('name') or '-':<14} {a.get('agent', '?'):<8} "
-              f"{a.get('agent_status', '?'):<8} {a.get('cwd', '')}")
+        print(
+            f"{mark} {a['pane_id']:<8} {a.get('name') or '-':<14} {a.get('agent', '?'):<8} "
+            f"{a.get('agent_status', '?'):<8} {a.get('cwd', '')}"
+        )
 
 
-def cmd_spawn(args):
-    if args.name:
-        live = [a for a in agents() if a.get("name") == args.name]
-        if live:
-            a = live[0]
-            print(json.dumps({"name": args.name, "pane_id": a["pane_id"],
-                              "kind": a.get("agent"), "reused": True}))
+def cmd_spawn(args) -> None:
+    target_cwd = str(Path(args.cwd or os.getcwd()).resolve())
+    repo_root, _, _ = ms.git_info(target_cwd)
+    explicit_role = (args.role or "").strip()
+    kind, is_override = _resolve_spawn_kind(explicit_role, args.kind, args.override_kind)
+    role = explicit_role or (args.name or kind).strip()
+    task_id = (args.task or "").strip()
+    store = get_store()
+    live_agents = agents()
+    live_by_pane = {a["pane_id"]: a for a in live_agents}
+
+    # 1. Reuse by (repo_root, task_id, role, kind) when task is provided.
+    if store and task_id:
+        for w in store.list_workers(repo_root, task_id=task_id, active_only=True):
+            if w["role"] != role or w["kind"] != kind:
+                continue
+            pane_id = w["pane_id"]
+            live = live_by_pane.get(pane_id)
+            if not live:
+                store.mark_worker_closed(pane_id)
+                continue
+            live_kind = live.get("agent")
+            if live_kind != kind:
+                die(
+                    f"tracked worker {w['name']} ({pane_id}) for role '{role}' is running as "
+                    f"'{live_kind}', not '{kind}'."
+                )
+            if not _worker_matches_repo(live, repo_root):
+                die(
+                    f"tracked worker {w['name']} ({pane_id}) moved to {live.get('cwd')}; "
+                    f"expected repo {repo_root}. Use a new name or close it first."
+                )
+            if live.get("agent_status") == "working":
+                die(
+                    f"worker {w['name']} ({pane_id}) for task '{task_id}' role '{role}' is currently busy. "
+                    f"Wait for it to finish before dispatching again."
+                )
+            state = check_ready(live)
+            if is_override and not w["kind_override"]:
+                store.record_worker(
+                    repo_root=repo_root, task_id=task_id, role=role, kind=kind,
+                    name=w["name"], pane_id=pane_id, cwd=w["cwd"],
+                    workspace_id=w["workspace_id"], created_by_task=w["created_by_task"],
+                    kind_override=True,
+                )
+            print(json.dumps({
+                "name": live.get("name") or w["name"],
+                "pane_id": pane_id,
+                "kind": live_kind or kind,
+                "role": role,
+                "task": task_id,
+                "state": state,
+                "reused": True,
+            }))
             return
-    split = ["pane", "split", "--current", "--direction", args.direction, "--no-focus"]
+
+    # 2. Check existing live agent with the same explicit --name.
+    if args.name:
+        matches = [a for a in live_agents if a.get("name") == args.name]
+        if matches:
+            a = matches[0]
+            live_kind = a.get("agent")
+            if live_kind != kind:
+                die(
+                    f"name collision: '{args.name}' is already running as '{live_kind}' "
+                    f"on {a['pane_id']}, not '{kind}'."
+                )
+            if not _worker_matches_repo(a, repo_root):
+                die(
+                    f"name collision: '{args.name}' on {a['pane_id']} is in repo '{a.get('cwd')}', "
+                    f"not '{repo_root}'."
+                )
+            if store and task_id:
+                existing_workers = [
+                    w for w in store.list_workers(repo_root, active_only=True)
+                    if w["pane_id"] == a["pane_id"]
+                ]
+                if existing_workers and any(w["task_id"] != task_id for w in existing_workers):
+                    other_task = existing_workers[0]["task_id"]
+                    die(
+                        f"name collision: '{args.name}' ({a['pane_id']}) belongs to task '{other_task}', "
+                        f"not '{task_id}'."
+                    )
+            if a.get("agent_status") == "working":
+                die(
+                    f"worker '{args.name}' ({a['pane_id']}) is currently busy; "
+                    f"refusing to reuse while working."
+                )
+            state = check_ready(a)
+            if store and task_id:
+                store.record_worker(
+                    repo_root=repo_root,
+                    task_id=task_id,
+                    role=role,
+                    kind=kind,
+                    name=args.name,
+                    pane_id=a["pane_id"],
+                    cwd=a.get("cwd") or target_cwd,
+                    workspace_id=a.get("workspace_id") or os.environ.get("HERDR_WORKSPACE_ID", ""),
+                    created_by_task=False,
+                    kind_override=is_override,
+                )
+            print(json.dumps({
+                "name": args.name,
+                "pane_id": a["pane_id"],
+                "kind": live_kind or kind,
+                "role": role,
+                "task": task_id,
+                "state": state,
+                "reused": True,
+            }))
+            return
+
+    # 3. Split a visible pane in the coordinator's workspace and start the agent.
+    if args.direction == "auto":
+        split_target, direction = _choose_auto_split(repo_root, task_id, store)
+    else:
+        split_target, direction = None, args.direction
+    split_origin = ["--pane", split_target] if split_target else ["--current"]
+    split = ["pane", "split", *split_origin, "--direction", direction, "--no-focus"]
     if args.ratio:
         split += ["--ratio", str(args.ratio)]
-    split += ["--cwd", args.cwd or os.getcwd()]
+    split += ["--cwd", target_cwd]
     res = herdr(*split)
     pane = (res.get("pane") or {}).get("pane_id") or res.get("pane_id")
     if not pane:
-        die(f"could not read new pane id from: {json.dumps(res)}")
-    name = args.name or f"{args.kind}-{uuid.uuid4().hex[:4]}"
-    start = ["agent", "start", name, "--kind", args.kind, "--pane", pane,
-             "--timeout", str(args.timeout * 1000)]
-    if args.agent_args:
-        start += ["--", *args.agent_args]
+        die(f"failed to open visible split pane; response: {json.dumps(res)}")
+    name = args.name or f"{kind}-{uuid.uuid4().hex[:4]}"
+    start = ["agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", str(args.timeout * 1000)]
+    launch = list(args.agent_args)
+    if roadmap.base_role(role) in ("coder", "reviewer", "plan-reviewer"):
+        if kind == "codex":
+            launch += ["--sandbox", "workspace-write", "--ask-for-approval", "never"]
+        elif kind == "agy":
+            launch += ["--sandbox", "--mode", "auto"]
+    if launch:
+        start += ["--", *launch]
     herdr(*start)
-    print(json.dumps({"name": name, "pane_id": pane, "kind": args.kind, "reused": False}))
+    ws_id = (res.get("pane") or {}).get("workspace_id") or os.environ.get("HERDR_WORKSPACE_ID", "")
+    if store and task_id:
+        store.record_worker(
+            repo_root=repo_root,
+            task_id=task_id,
+            role=role,
+            kind=kind,
+            name=name,
+            pane_id=pane,
+            cwd=target_cwd,
+            workspace_id=ws_id,
+            created_by_task=True,
+            kind_override=is_override,
+        )
+    info = herdr("agent", "get", pane, check=False)
+    started = (
+        info.get("agent")
+        if isinstance(info, dict) and isinstance(info.get("agent"), dict) and info.get("agent")
+        else {"pane_id": pane, "name": name, "agent": kind, "agent_status": "unknown"}
+    )
+    if started.get("pane_id") != pane or started.get("agent") != kind or started.get("name") != name:
+        die(f"Check worker identity on {pane} before dispatch.")
+    state = check_ready(started)
+    if state == "working":
+        die(
+            f"worker '{name}' ({pane}) is not idle after start (status=working). "
+            f"Inspect with: agent-link read {name}",
+            3,
+        )
+    print(json.dumps({
+        "name": name,
+        "pane_id": pane,
+        "kind": kind,
+        "role": role,
+        "task": task_id,
+        "state": state,
+        "workspace_id": ws_id,
+        "direction": direction,
+        "split_pane": split_target or self_pane() or "",
+        "reused": False,
+    }))
 
 
-def thread_dir(name):
+def thread_dir(name: str) -> Path:
     if not NAME_RE.match(name):
         die(f"invalid thread name '{name}' (use [a-z][a-z0-9_-]{{0,31}})")
     return CHANNEL_ROOT / "threads" / name
 
 
-def cmd_thread(args):
+def cmd_thread(args) -> None:
     if args.action == "list":
         root = CHANNEL_ROOT / "threads"
         for d in sorted(root.iterdir()) if root.exists() else []:
@@ -158,32 +645,147 @@ def cmd_thread(args):
         return
     tdir = thread_dir(args.name)
     ctx = tdir / "context.md"
+    repo_root, branch, revision = ms.git_info(os.getcwd())
+
     if args.action == "new":
-        if ctx.exists():
+        if ctx.exists() and not args.force:
             die(f"thread exists: {ctx}")
         tdir.mkdir(parents=True, exist_ok=True)
         goal = (read_message(args) if (args.message or args.file) else "(fill in)").strip()
-        ctx.write_text(CONTEXT_TEMPLATE.format(name=args.name, goal=goal))
+        store = get_store()
+        task = {"goal": goal, "decisions": [], "key_files": [], "progress": [], "open_questions": []}
+        if store:
+            try:
+                task = store.upsert_task(repo_root, args.name, goal, branch=branch, revision=revision)
+                task = store.get_task(repo_root, args.name) or task
+            except ms.MemoryError as exc:
+                warn(f"could not persist task '{args.name}' (degraded mode): {exc}")
+        ctx.write_text(render_context_md(args.name, task), encoding="utf-8")
         print(ctx)
+
+    elif args.action == "resume":
+        store = get_store()
+        if not store:
+            if ctx.exists():
+                warn("memory DB unavailable; keeping existing temporary context.md")
+                print(ctx)
+                return
+            die(f"memory DB unavailable and no temporary context exists for '{args.name}'")
+        task = store.get_task(repo_root, args.name)
+        if not task:
+            if ctx.exists():
+                parsed = _parse_context_md(ctx.read_text(encoding="utf-8"))
+                task = store.upsert_task(
+                    repo_root, args.name, parsed["goal"] or "(fill in)", branch=branch, revision=revision
+                )
+                task = store.update_task_fields(
+                    repo_root,
+                    args.name,
+                    decisions=parsed["decisions"],
+                    key_files=parsed["key_files"],
+                    progress=parsed["progress"],
+                    open_questions=parsed["open_questions"],
+                )
+            else:
+                die(f"no saved task '{args.name}' for repo {repo_root}")
+        memories = store.get_task_memories(repo_root, args.name)
+        tdir.mkdir(parents=True, exist_ok=True)
+        ctx.write_text(render_context_md(args.name, task, memories), encoding="utf-8")
+        print(ctx)
+
+    elif args.action == "refresh":
+        store = get_store()
+        if not store:
+            warn("memory DB unavailable; cannot refresh from durable store")
+            if ctx.exists():
+                print(ctx)
+                return
+            die(f"no context.md found for '{args.name}'")
+        task = store.get_task(repo_root, args.name)
+        local = _parse_context_md(ctx.read_text(encoding="utf-8")) if ctx.exists() else None
+        if not task:
+            goal = (local["goal"] if local else "") or "(fill in)"
+            store.upsert_task(repo_root, args.name, goal, branch=branch, revision=revision)
+            task = store.get_task(repo_root, args.name)
+        if local:
+            task = store.update_task_fields(
+                repo_root,
+                args.name,
+                goal=local["goal"] or task["goal"],
+                decisions=_merge_lists(task["decisions"], local["decisions"]),
+                key_files=_merge_lists(task["key_files"], local["key_files"]),
+                progress=_merge_lists(task["progress"], local["progress"]),
+                open_questions=_merge_lists(task["open_questions"], local["open_questions"]),
+            )
+        memories = store.get_task_memories(repo_root, args.name)
+        tdir.mkdir(parents=True, exist_ok=True)
+        ctx.write_text(render_context_md(args.name, task, memories), encoding="utf-8")
+        print(ctx)
+
     elif args.action == "path":
         print(ctx)
+
     elif args.action == "show":
         if not ctx.exists():
-            die(f"no such thread: {args.name}")
-        print(ctx.read_text())
+            die(f"no such thread: {args.name} (try: agent-link thread resume {args.name})")
+        print(ctx.read_text(encoding="utf-8"))
+
+    elif args.action == "close":
+        store = get_store()
+        registered = store.list_workers(repo_root, task_id=args.name, active_only=True) if store else []
+        if registered or not store:
+            require_herdr()
+        if store:
+            flush_fallback_captures(store, repo_root, args.name)
+            store.flush_pending_captures(repo_root, args.name)
+            remaining = store.pending_capture_count(repo_root, args.name) + fallback_capture_count(repo_root, args.name)
+            if remaining > 0 and not args.force:
+                die(
+                    f"refusing to close task '{args.name}': {remaining} unsaved pending capture(s) remain. "
+                    f"Resolve the database issue and retry, or pass --force."
+                )
+        closed_panes: list[str] = []
+        skipped_panes: list[dict] = []
+        if registered:
+            live_by_pane = {a["pane_id"]: a for a in agents()}
+            for w in registered:
+                pid = w["pane_id"]
+                if not w.get("created_by_task"):
+                    skipped_panes.append({"pane_id": pid, "reason": "pre-existing pane"})
+                    continue
+                if pid == self_pane():
+                    skipped_panes.append({"pane_id": pid, "reason": "coordinator pane"})
+                    continue
+                live = live_by_pane.get(pid)
+                if not live:
+                    store.mark_worker_closed(pid)
+                    continue
+                if not same_worker(w, live):
+                    skipped_panes.append({"pane_id": pid, "reason": "identity changed"})
+                    continue
+                if live.get("agent_status") not in SETTLED:
+                    skipped_panes.append({"pane_id": pid, "reason": f"status={live.get('agent_status')}"})
+                    continue
+                herdr("pane", "close", pid)
+                store.mark_worker_closed(pid)
+                closed_panes.append(pid)
+            task = store.get_task(repo_root, args.name)
+            if task:
+                store.update_task_fields(repo_root, args.name, status="closed")
+        print(json.dumps({"task": args.name, "closed_panes": closed_panes, "skipped_panes": skipped_panes}))
 
 
-def read_message(args):
+def read_message(args) -> str:
     if args.message:
         return args.message
     if args.file:
-        return Path(args.file).read_text()
+        return Path(args.file).read_text(encoding="utf-8")
     if not sys.stdin.isatty():
         return sys.stdin.read()
     die("provide the message with -m TEXT, -f FILE, or stdin")
 
 
-def sender_label():
+def sender_label() -> str:
     me = self_pane()
     for a in agents():
         if a["pane_id"] == me:
@@ -191,27 +793,241 @@ def sender_label():
     return me or "unknown"
 
 
-def cmd_send(args):
+def _build_shared_context_block(thread_name: str, ctx: Path, body: str, repo_root: str) -> str:
+    lines = [
+        "## Shared context (read first)",
+        "",
+        f"Thread `{thread_name}`: `{ctx}`.",
+        "Read it before exploring, verify referenced files against the current checkout, "
+        "and do NOT edit `context.md` directly (only the coordinator updates shared context).",
+        "",
+    ]
+    store = get_store()
+    if store is None:
+        lines.append("> Note: persistent memory database is unavailable (degraded mode). Using thread context only.")
+        lines.append("")
+        return "\n".join(lines) + "\n"
+
+    task = store.get_task(repo_root, thread_name)
+    query_parts = [body]
+    if task:
+        lines.append("### Current task state")
+        lines.append(f"- Goal: {task['goal']}")
+        if task.get("branch") or task.get("revision"):
+            lines.append(f"- Repo ref: {task.get('branch') or '?'} @ {task.get('revision') or '?'}")
+        if task.get("decisions"):
+            lines.append("- Accepted decisions: " + "; ".join(task["decisions"][:5]))
+        if task.get("open_questions"):
+            lines.append("- Open questions: " + "; ".join(task["open_questions"][:3]))
+        lines.append("")
+        query_parts.append(task["goal"])
+
+    paths = ms.extract_paths(body + " " + (task["goal"] if task else ""))
+    try:
+        matches = store.search_memories(
+            repo_root=repo_root,
+            query=" ".join(query_parts),
+            extra_paths=paths,
+            limit=DEFAULT_CONTEXT_LIMIT,
+            max_chars=DEFAULT_CONTEXT_CHARS,
+        )
+    except ms.MemoryError as exc:
+        warn(f"memory search failed (degraded mode): {exc}")
+        lines.append(f"> Note: memory search failed ({exc}); continuing with task state only.")
+        lines.append("")
+        matches = []
+
+    if matches:
+        lines.append(ms.format_memories_for_prompt(matches).rstrip())
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def _persist_reply_findings(msg_id: str, target: str, reply_text: str) -> bool:
+    if "/" not in msg_id:
+        return False
+    thread_name = msg_id.split("/", 1)[0]
+    repo_root, branch, revision = ms.git_info(os.getcwd())
+    store = get_store()
+    if store is None:
+        append_fallback_capture({
+            "repo_root": repo_root,
+            "task_id": thread_name,
+            "source_msg_id": msg_id,
+            "reply_text": reply_text,
+            "author": target,
+            "branch": branch,
+            "revision": revision,
+        })
+        warn(f"queued pending capture for {msg_id} (memory DB unavailable)")
+        return False
+    try:
+        res = store.capture_reply(
+            repo_root=repo_root,
+            task_id=thread_name,
+            source_msg_id=msg_id,
+            reply_text=reply_text,
+            author=target,
+            branch=branch,
+            revision=revision,
+        )
+        if res.get("rejected"):
+            warn(f"rejected {res['rejected']} finding(s) from {msg_id}: {'; '.join(res.get('errors', []))}")
+        return not res.get("rejected")
+    except Exception as exc:
+        try:
+            store.enqueue_pending_capture(
+                repo_root=repo_root,
+                task_id=thread_name,
+                source_msg_id=msg_id,
+                payload={
+                    "reply_text": reply_text,
+                    "author": target,
+                    "branch": branch,
+                    "revision": revision,
+                },
+                error=str(exc),
+            )
+        except Exception:
+            append_fallback_capture({
+                "repo_root": repo_root,
+                "task_id": thread_name,
+                "source_msg_id": msg_id,
+                "reply_text": reply_text,
+                "author": target,
+                "branch": branch,
+                "revision": revision,
+            })
+        warn(f"queued pending capture for {msg_id}: {exc}")
+        return False
+
+
+ROLE_GUIDANCE = {
+    "reviewer": "Inspect changed logic against requirements, callers and edge cases. Run focused tests. Report commands, results and gaps. For each issue give path:line, impact, concrete fix and regression check. CHANGES for failures or blocked verification. Do not edit.",
+    "scout": "Trace relevant symbols and dependencies once. Report path:line, applicable rules, shared writes, contracts and focused checks for the planner. Read only.",
+    "planner": "Use scout evidence. Follow the agent-link skill roadmap schema for parallel edits. Include exact symbols, rules, contracts, dependencies, acceptance and tests. Flag gaps to the coordinator.",
+    "plan-reviewer": "Check scout coverage, file ownership, dependency order, shared outputs, acceptance and integration tests. Validate parallel plans with agent-link roadmap.",
+    "coder": "Follow the approved assignment and mandatory rules. Verify targeted symbols only. Report scope conflicts before editing other files. Run assigned checks.",
+}
+
+
+def checked_plan(path, repo_root):
+    try:
+        return roadmap.load(path, repo_root)
+    except (ValueError, OSError, RuntimeError) as exc:
+        die(f"invalid roadmap: {exc}")
+
+
+def cmd_roadmap(args):
+    tasks = checked_plan(args.path, ms.git_info(os.getcwd())[0])
+    print(json.dumps({role: item["after"] for role, item in tasks.items()}, indent=2))
+
+
+def inline_notice(msg_id, body, context, role, reply):
+    """Keep routine prompts self-contained. Never truncate longer assignments."""
+    parts = [f"[agent-link] Inline {msg_id}"]
+    if context:
+        sections = re.split(r"(?m)^## ", context)[1:]
+        for section in sections:
+            title, _, value = section.partition("\n")
+            if value.strip() not in ("", "-"):
+                parts.append(f"{title}: {value.strip()}")
+    parts.append(body)
+    if reply is None:
+        parts.append("No reply file needed.")
+    else:
+        if role in ("reviewer", "plan-reviewer"):
+            parts.append("First line APPROVE or CHANGES.")
+        if "/" in msg_id:
+            parts.append("Use ### headings: Progress, Decisions proposed, Evidence (repo path:line), Tests, Unresolved issues. Fill each or use None.")
+        parts.append(f"Write full reply to {reply}.")
+    notice = "\n".join(parts)
+    if len(notice.encode()) > 3000 or re.search(r"[\x00-\x08\x0b-\x1f\x7f]", notice):
+        return None
+    return notice
+
+
+def cmd_send(args) -> None:
     peer = resolve(args.target)
-    body = read_message(args).strip()
+    if args.wait and args.no_reply:
+        die("--wait requires a reply")
+    check_ready(peer)
+    workers = []
+    if peer.get("agent_status") == "working" and not args.force:
+        die(
+            f"peer '{label(peer)}' ({peer['pane_id']}) is currently busy (working). "
+            f"Wait for it to finish or pass --force."
+        )
+    repo_root, _, _ = ms.git_info(os.getcwd())
+    store = get_store()
+    if store:
+        workers = [
+            w for w in store.list_workers(repo_root, active_only=True)
+            if w["pane_id"] == peer["pane_id"]
+        ]
+        live_kind = peer.get("agent")
+        for w in workers:
+            if args.thread and args.thread != w["task_id"]:
+                die(f"worker {peer['pane_id']} belongs to task '{w['task_id']}'.")
+            if live_kind != w["kind"]:
+                die(
+                    f"worker '{label(peer)}' ({peer['pane_id']}) for role '{w['role']}' is running as "
+                    f"'{live_kind}', expected registered kind '{w['kind']}'."
+                )
+            default = ROLE_DEFAULT_KIND.get(roadmap.base_role(w["role"]))
+            if default and live_kind != default and not w["kind_override"]:
+                die(f"Role '{w['role']}' requires {default}. Re-spawn with an explicit --override-kind.")
+    worker = workers[0] if len(workers) == 1 and args.thread else None
+    role = worker["role"] if worker else ""
+    body = read_message(args).strip() if args.message or args.file or not args.roadmap else ""
+    if args.roadmap:
+        tasks = checked_plan(args.roadmap, repo_root)
+        if role not in tasks or args.no_reply or not _worker_matches_repo(peer, repo_root):
+            die("--roadmap requires a matching tracked coder in this repo, --thread and a reply")
+        body = "Edit only the listed files.\n" + json.dumps(tasks[role], ensure_ascii=False) + "\n" + body
+    try:
+        ms.check_for_secrets_or_dumps(body, "assignment")
+    except ms.ValidationError as exc:
+        die(str(exc))
+    guidance = ROLE_GUIDANCE.get(roadmap.base_role(role))
+    if guidance:
+        body = guidance + "\n\n" + body
     msg_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     shared = ""
+    reply_format_hint = ""
     if args.thread:
         ctx = thread_dir(args.thread) / "context.md"
         if not ctx.exists():
-            die(f"no such thread '{args.thread}'; create it: agent-link thread new {args.thread} -m GOAL")
+            die(
+                f"no such thread '{args.thread}'; create or resume it: "
+                f"agent-link thread new {args.thread} -m GOAL (or thread resume {args.thread})"
+            )
         msg_id = f"{args.thread}/{msg_id}"
-        shared = (
-            f"## Shared context (read first)\n\n"
-            f"Thread `{args.thread}`: `{ctx}`. Read it before exploring the repo and rely on its "
-            f"Decisions and Key files instead of re-reading them unless you need more detail. "
-            f"Before you write the reply, append your new durable findings (max ~10 bullets, "
-            f"with path:line refs) to its Log section; do not rewrite other sections.\n\n"
+        if args.roadmap:
+            shared = f"Thread state: `{ctx}`. Check current decisions and any blockers.\n\n"
+        else:
+            shared = _build_shared_context_block(args.thread, ctx, body, repo_root)
+        reply_format_hint = (
+            "Include a structured summary at the end of your reply:\n"
+            "### Progress\n### Decisions proposed\n### Evidence\n### Tests\n### Unresolved issues\n\n"
         )
-    box = (CHANNEL_ROOT / "threads" / msg_id.replace("/", "/msgs/", 1)) if args.thread \
+    box = (
+        CHANNEL_ROOT / "threads" / msg_id.replace("/", "/msgs/", 1)
+        if args.thread
         else CHANNEL_ROOT / msg_id
+    )
     box.mkdir(parents=True, exist_ok=True)
     request, reply = box / "request.md", box / "reply.md"
+    if role in ("reviewer", "plan-reviewer"):
+        reply_format_hint += "First line must be APPROVE or CHANGES.\n"
+    if role:
+        reply_format_hint += "Fill all five sections. Cite existing repo-relative paths under Evidence. Use None for no unresolved issues.\n"
+    (box / "dispatch.json").write_text(json.dumps({
+        "pane": peer["pane_id"], "repo": repo_root, "role": role,
+        "name": peer.get("name"), "kind": peer.get("agent"),
+        "owned": bool(worker and worker["created_by_task"] and not args.no_reply),
+    }))
+
     me = self_pane()
     request.write_text(
         f"# agent-link message {msg_id}\n\n"
@@ -221,105 +1037,274 @@ def cmd_send(args):
         f"## How to reply\n\n"
         f"Write your complete answer as markdown to `{reply}` (create the file). "
         f"That file is the only thing the sender reads, so put the full result there, "
-        f"not just in your chat output. Do not edit this request file.\n"
+        f"not just in your chat output. Do not edit this request file.\n\n"
+        f"{reply_format_hint}",
+        encoding="utf-8",
     )
-    notice = (f"[agent-link] New message {msg_id} from {sender_label()}. "
-              f"Read {request} and do what it asks, then write your full reply to {reply}.")
+    notice = (
+        f"[agent-link] New message {msg_id} from {sender_label()}. "
+        f"Read {request} and do what it asks, then write your full reply to {reply}."
+    )
     if args.no_reply:
-        notice = (f"[agent-link] New message {msg_id} from {sender_label()}. "
-                  f"Read {request} and do what it asks. No reply file is needed.")
+        notice = (
+            f"[agent-link] New message {msg_id} from {sender_label()}. "
+            f"Read {request} and do what it asks. No reply file is needed."
+        )
+    if not args.file_only:
+        context = ctx.read_text() if args.thread else ""
+        notice = inline_notice(msg_id, body, context, role, None if args.no_reply else reply) or notice
     target = label(peer)
-    prompt = ["agent", "prompt", target, notice]
+    prompt = ["agent", "prompt", peer["pane_id"], notice]
     if not args.wait:
         herdr(*prompt)
-        print(json.dumps({"id": msg_id, "peer": target, "request": str(request), "reply": str(reply)}))
+        print(json.dumps({"id": msg_id, "peer": target, "pane_id": peer["pane_id"], "request": str(request), "reply": str(reply)}))
         return
-    herdr(*prompt, "--wait", "--timeout", str(args.timeout * 1000))
-    finish(msg_id, target, args)
+    herdr(*prompt)
+    finish(msg_id, target, peer["pane_id"], args)
 
 
-def msg_box(msg_id):
+def msg_box(msg_id: str) -> Path:
     if "/" in msg_id:
         thread, mid = msg_id.split("/", 1)
         return thread_dir(thread) / "msgs" / mid
     return CHANNEL_ROOT / msg_id
 
 
-def finish(msg_id, target, args):
-    reply = msg_box(msg_id) / "reply.md"
-    deadline = time.time() + args.timeout
+def same_worker(worker, live):
+    return (bool(live.get("cwd")) and worker["pane_id"] == live.get("pane_id") and worker["name"] == live.get("name")
+            and worker["kind"] == live.get("agent") and _worker_matches_repo(live, worker["repo_root"]))
+
+
+def reply_error(text, role, repo):
+    if not text.strip():
+        return "missing or empty reply.md"
+    if not role:
+        return None
+    if role in ("plan-reviewer", "reviewer") and text.strip().splitlines()[0].strip() not in ("APPROVE", "CHANGES"):
+        return "first line must be APPROVE or CHANGES"
+    for title in ("Progress", "Decisions proposed", "Evidence", "Tests", "Unresolved issues"):
+        if not re.search(r"(?im)^#{1,4} +"+re.escape(title)+r":?[ \t]*\n\s*(?!#)\S", text):
+            return f"missing or empty section: {title}"
+    if not ms._extract_section(text, ("progress",)):
+        return "no progress supplied"
+    evidence = ms._extract_section(text, ("evidence",))
+    root = Path(repo).resolve()
+    paths = re.findall(r"(?:^|[\s`(])([\w.-]+(?:/[\w.-]+)+|[\w-]+\.[\w-]+)(?=[:\s`),]|$)", " ".join(evidence))
+    for path in paths:
+        candidate = (root / path).resolve()
+        if not candidate.is_relative_to(root) or not candidate.exists():
+            return f"invalid evidence path: {path}"
+    if not paths:
+        return "cite an existing repository file under Evidence"
+    return None
+
+
+def cleanup_worker(dispatch, task, text, box):
+    if not dispatch.get("owned") or roadmap.base_role(dispatch["role"]) not in ("scout", "coder", "executor"):
+        return
+    if ms._extract_section(text, ("unresolved issues",)):
+        return
+    store = get_store()
+    repo, pid = dispatch["repo"], dispatch["pane"]
+    if not store or pid == self_pane() or store.pending_capture_count(repo, task) or fallback_capture_count(repo, task):
+        return
+    for other in box.parent.glob("*/dispatch.json"):
+        if other.parent != box and other.stat().st_mtime_ns >= (box / "dispatch.json").stat().st_mtime_ns:
+            if json.loads(other.read_text()).get("pane") == pid:
+                return
+    for w in store.list_workers(repo, task_id=task, active_only=True):
+        if w["pane_id"] != pid or not w["created_by_task"] or w["role"] != dispatch["role"]:
+            continue
+        live = herdr("agent", "get", pid).get("agent") or {}
+        if same_worker(w, live) and live.get("agent_status") in SETTLED:
+            herdr("pane", "close", pid)
+            store.mark_worker_closed(pid)
+            warn(f"Closed completed {w['role']} pane {pid}")
+        return
+
+
+def finish(msg_id: str, target: str, pane_id: str, args) -> None:
+    box = msg_box(msg_id)
+    reply = box / "reply.md"
+    meta = box / "dispatch.json"
+    dispatch = json.loads(meta.read_text()) if meta.exists() else {}
+    repo = ms.git_info(os.getcwd())[0]
+    if dispatch and (dispatch["pane"] != pane_id or dispatch["repo"] != repo):
+        die("Message belongs to another pane or project")
+    deadline = time.monotonic() + args.timeout
+    retry_at = time.monotonic() + 2
+    error = ""
     while True:
-        status = herdr("agent", "get", target).get("agent", {})
-        state = status.get("agent_status") if isinstance(status, dict) else None
-        if reply.exists() and state in SETTLED:
-            print(reply.read_text())
-            return
+        live = herdr("agent", "get", pane_id).get("agent") or {}
+        if not live or (dispatch and (live.get("name"), live.get("agent")) != (dispatch["name"], dispatch["kind"])):
+            die(f"Worker identity changed for {pane_id}, message {msg_id}")
+        state = live.get("agent_status")
         if state == "blocked":
-            die(f"{target} is blocked on an approval/question. Inspect with: agent-link read {target}", 3)
-        if state in SETTLED and not reply.exists():
-            # Agent finished its turn without writing the reply file; surface its screen.
-            print(f"(no reply file at {reply}; last output of {target} follows)\n")
-            print(read_text(target, args.lines))
-            return
-        if time.time() > deadline:
-            die(f"timed out waiting for {target}; resume with: agent-link wait {msg_id} {target}", 4)
-        herdr("agent", "wait", target, "--timeout", "15000", check=False)
-        time.sleep(1)
+            die(f"{pane_id} blocked on approval in {live.get('cwd')}. Resume: agent-link wait {msg_id} {target}", 3)
+        if state in SETTLED:
+            text = reply.read_text(encoding="utf-8") if reply.is_file() else ""
+            error = reply_error(text, dispatch.get("role"), repo)
+            if not error:
+                saved = _persist_reply_findings(msg_id, target, text)
+                print(text, flush=True)
+                if saved:
+                    cleanup_worker(dispatch, msg_id.split("/")[0], text, box)
+                return
+            if time.monotonic() >= retry_at:
+                marker = box / "retry"
+                if marker.exists() or not dispatch:
+                    die(f"{msg_id}: {error}. Inspect {pane_id} and resume with agent-link wait {msg_id} {target}", 5)
+                check_ready(live)
+                marker.touch(exist_ok=False)
+                herdr("agent", "prompt", pane_id, f"Correct only the reply for {msg_id}: {error}. Read {box / 'request.md'} and write the corrected reply to {reply}. Do not repeat the task.")
+                retry_at = time.monotonic() + 5
+        else:
+            retry_at = time.monotonic() + 2
+        if time.monotonic() >= deadline:
+            die(f"Timeout ({error or state}) on {pane_id}. Resume: agent-link wait {msg_id} {target}", 4)
+        time.sleep(0.5)
 
 
-def cmd_wait(args):
-    finish(args.id, label(resolve(args.target)), args)
+def cmd_wait(args) -> None:
+    peer = resolve(args.target)
+    finish(args.id, label(peer), peer["pane_id"], args)
 
 
-def cmd_read(args):
+def cmd_read(args) -> None:
     print(read_text(label(resolve(args.target)), args.lines))
 
 
-def cmd_close(args):
+def cmd_close(args) -> None:
     peer = resolve(args.target)
     if peer["pane_id"] == self_pane():
         die("refusing to close the calling pane")
     herdr("pane", "close", peer["pane_id"])
+    store = get_store()
+    if store:
+        store.mark_worker_closed(peer["pane_id"])
     print(json.dumps({"closed": peer["pane_id"]}))
 
 
-def main():
+def cmd_memory(args) -> None:
+    store = ms.MemoryStore(args.db) if args.db else ms.MemoryStore()
+    repo_root, branch, revision = ms.git_info(args.cwd or os.getcwd())
+
+    if args.action == "add":
+        if not args.type or not args.summary:
+            die("memory add requires --type and --summary")
+        try:
+            rec = store.add_memory(
+                repo_root=repo_root,
+                task_id=args.task or "general",
+                mem_type=args.type,
+                summary=args.summary,
+                evidence=args.evidence or [],
+                author=args.author or "coordinator",
+                source_msg_id=args.source_msg or "",
+                branch=branch,
+                revision=revision,
+                status=args.status,
+                supersedes_id=args.supersedes,
+            )
+        except ms.MemoryError as exc:
+            die(str(exc))
+        print(json.dumps(rec, indent=2))
+
+    elif args.action == "search":
+        if not args.query:
+            die("memory search requires a query")
+        hits = store.search_memories(
+            repo_root=repo_root,
+            query=args.query,
+            extra_paths=ms.extract_paths(args.query),
+            task_id=args.task or None,
+            limit=args.limit,
+            max_chars=args.max_chars,
+        )
+        print(json.dumps(hits, indent=2))
+
+    elif args.action == "status":
+        print(json.dumps(store.status(None if args.all else repo_root), indent=2))
+
+    elif args.action == "forget":
+        if args.id is None:
+            die("memory forget requires a numeric memory id")
+        deleted = store.forget(args.id, repo_root=None if args.all else repo_root)
+        if not deleted:
+            die(f"memory {args.id} not found")
+        print(json.dumps({"deleted": args.id}))
+
+    elif args.action == "rebuild":
+        count = store.rebuild_index()
+        print(json.dumps({"rebuilt": count}))
+
+
+def main() -> None:
     p = argparse.ArgumentParser(prog="agent-link", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("roadmap", help="validate parallel file ownership and print prerequisites")
+    s.add_argument("path")
+    s.set_defaults(fn=cmd_roadmap)
 
     s = sub.add_parser("peers", help="list live agents in Herdr")
     s.add_argument("--all", action="store_true", help="include the calling agent")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_peers)
 
-    s = sub.add_parser("spawn", help="split the current pane and start an agent in it")
-    s.add_argument("--kind", required=True, help="herdr agent kind, e.g. codex, claude, agy")
-    s.add_argument("--name", help="agent name (default: <kind>-xxxx)")
-    s.add_argument("--direction", choices=["right", "down"], default="down")
+    s = sub.add_parser("spawn", help="split the current pane and start a visible agent")
+    s.add_argument("--kind", help="herdr agent kind, e.g. codex, claude, agy (defaults from --role for built-in roles)")
+    s.add_argument("--override-kind", action="store_true", help="allow --kind to override the default kind for a built-in --role")
+    s.add_argument("-n", "--name", help="agent name (default: <kind>-xxxx)")
+    s.add_argument("-r", "--role", help="worker role, e.g. planner, coder, reviewer, tester")
+    s.add_argument("-t", "--task", help="task/thread id owning this worker")
+    s.add_argument("--direction", choices=["auto", "right", "down"], default="auto")
     s.add_argument("--ratio", type=float)
     s.add_argument("--cwd")
     s.add_argument("--timeout", type=int, default=60, help="seconds to wait for readiness")
     s.add_argument("agent_args", nargs="*", help="extra args after --, passed to the agent")
     s.set_defaults(fn=cmd_spawn)
 
-    for name, fn, hlp in (("send", cmd_send, "send a message (file-backed) to a peer"),):
-        s = sub.add_parser(name, help=hlp)
-        s.add_argument("target", help="agent name, pane id, or kind (codex, agy, claude...)")
-        s.add_argument("-m", "--message")
-        s.add_argument("-f", "--file")
-        s.add_argument("--wait", action="store_true", help="block until the peer replies")
-        s.add_argument("--thread", help="attach a shared context thread (see: agent-link thread)")
-        s.add_argument("--no-reply", action="store_true", help="fire-and-forget instruction")
-        s.add_argument("--timeout", type=int, default=1800, help="seconds (default 1800)")
-        s.add_argument("--lines", type=int, default=120)
-        s.set_defaults(fn=fn)
+    s = sub.add_parser("send", help="send a message (file-backed) to a peer")
+    s.add_argument("target", help="agent name, pane id, or kind (codex, agy, claude...)")
+    s.add_argument("-m", "--message")
+    s.add_argument("-f", "--file")
+    s.add_argument("--file-only", action="store_true", help="deliver a request path instead of inline text")
+    s.add_argument("-r", "--roadmap", help="validate JSON and send only the tracked coder assignment")
+    s.add_argument("-w", "--wait", action="store_true", help="block until the peer replies")
+    s.add_argument("-t", "--thread", help="attach a shared context thread (see: agent-link thread)")
+    s.add_argument("--no-reply", action="store_true", help="fire-and-forget instruction")
+    s.add_argument("--force", action="store_true", help="send even if peer is working")
+    s.add_argument("--timeout", type=int, default=1800, help="seconds (default 1800)")
+    s.add_argument("--lines", type=int, default=120)
+    s.set_defaults(fn=cmd_send)
 
-    s = sub.add_parser("thread", help="shared context threads: new|show|path|list")
-    s.add_argument("action", choices=["new", "show", "path", "list"])
+    s = sub.add_parser("thread", help="shared context threads: new|resume|refresh|show|path|list|close")
+    s.add_argument("action", choices=["new", "resume", "refresh", "show", "path", "list", "close"])
     s.add_argument("name", nargs="?", default="")
     s.add_argument("-m", "--message", help="goal text for 'new'")
     s.add_argument("-f", "--file", help="goal file for 'new'")
+    s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_thread)
+
+    s = sub.add_parser("memory", help="persistent project memory: add|search|status|forget|rebuild")
+    s.add_argument("action", choices=["add", "search", "status", "forget", "rebuild"])
+    s.add_argument("query", nargs="?", default="", help="search query for 'search'")
+    s.add_argument("--id", type=int, help="memory id for 'forget'")
+    s.add_argument("--db", help="override SQLite DB path")
+    s.add_argument("--cwd", help="repo working directory (default: current dir)")
+    s.add_argument("--task", help="task id scope")
+    s.add_argument("--type", help="memory type for 'add'")
+    s.add_argument("--summary", help="concise summary for 'add'")
+    s.add_argument("--evidence", action="append", help="repo-relative path[:line] evidence (repeatable)")
+    s.add_argument("--author", help="author label for 'add'")
+    s.add_argument("--source-msg", dest="source_msg", help="source message id")
+    s.add_argument("--status", help="override status (active|proposed)")
+    s.add_argument("--supersedes", type=int, help="id of earlier memory superseded by this one")
+    s.add_argument("--limit", type=int, default=DEFAULT_CONTEXT_LIMIT)
+    s.add_argument("--max-chars", dest="max_chars", type=int, default=DEFAULT_CONTEXT_CHARS)
+    s.add_argument("--all", action="store_true", help="include all repos (status/forget)")
+    s.set_defaults(fn=cmd_memory)
 
     s = sub.add_parser("wait", help="wait for the reply to an earlier message")
     s.add_argument("id")
@@ -338,10 +1323,12 @@ def main():
     s.set_defaults(fn=cmd_close)
 
     args = p.parse_args()
+    if args.cmd in ("memory", "roadmap"):
+        return args.fn(args)
     if args.cmd == "thread":
         if args.action != "list" and not args.name:
             die("thread name required")
-        return args.fn(args)  # file-only; works without Herdr
+        return args.fn(args)
     require_herdr()
     args.fn(args)
 
