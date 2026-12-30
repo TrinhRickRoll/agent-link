@@ -1,0 +1,32 @@
+{
+  "playground-trigger": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 /home/trinh/.agents/skills/playground/hooks/playground_trigger.py",
+        "timeout": 10
+      }
+    ]
+  },
+  "git-pr-review-gate": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 /home/trinh/.agents/hooks/git-pr-review-gate.py",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /home/trinh/.agents/hooks/git-pr-review-gate.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
