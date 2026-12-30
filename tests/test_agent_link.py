@@ -520,8 +520,10 @@ class AgentLinkCLITests(unittest.TestCase):
             worker = json.loads(self._run("spawn", "--task", "demo", "--role", role, "--name", role).stdout)
             self.assertEqual(worker["kind"], "agy")
             panes.add(worker["pane_id"])
-            items.append(dict(role=role, files=[role+".py"], after=[], rules="Keep API",
-                              steps="Update handler", acceptance="Returns OK", tests="unittest"))
+            items.append(dict(role=role, files=[role+".py"], after=[],
+                              goal=f"Implement {role} flow", contracts="POST /ok -> 200",
+                              rules="Keep API", steps="Update handler",
+                              acceptance="Returns OK", tests="unittest"))
         self.assertEqual(len(panes), 2)
         plan = self.repo / "plan.json"
         plan.write_text(json.dumps(items))
@@ -531,6 +533,9 @@ class AgentLinkCLITests(unittest.TestCase):
         request = Path(result["request"]).read_text()
         self.assertIn("coder-ui.py", request)
         self.assertNotIn("coder-api.py", request)
+        self.assertIn("Goal: Implement coder-ui flow", request)
+        self.assertIn("Contracts: POST /ok -> 200", request)
+        self.assertLess(request.index("Steps:"), request.index("Constraints (rules):"))
         self._run("wait", result["id"], "coder-ui")
         self.assertIn(result["pane_id"], self.state()["closed"])
         items[1]["files"] = ["./coder-ui.py"]

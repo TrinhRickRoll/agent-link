@@ -903,12 +903,35 @@ def _persist_reply_findings(msg_id: str, target: str, reply_text: str) -> bool:
 
 
 ROLE_GUIDANCE = {
-    "reviewer": "Inspect changed logic against requirements, callers and edge cases. Run focused tests. Report commands, results and gaps. For each issue give path:line, impact, concrete fix and regression check. CHANGES for failures or blocked verification. Do not edit.",
-    "scout": "Trace relevant symbols and dependencies once. Report path:line, applicable rules, shared writes, contracts and focused checks for the planner. Read only.",
-    "planner": "Use scout evidence. Follow the agent-link skill roadmap schema for parallel edits. Include exact symbols, rules, contracts, dependencies, acceptance and tests. Flag gaps to the coordinator.",
-    "plan-reviewer": "Check scout coverage, file ownership, dependency order, shared outputs, acceptance and integration tests. Validate parallel plans with agent-link roadmap.",
-    "coder": "Follow the approved assignment and mandatory rules. Verify targeted symbols only. Report scope conflicts before editing other files. Run assigned checks.",
+    "reviewer": "Inspect changed logic against requirements and plan (flag scope drift), callers and edge cases. Run focused tests. Report commands, results and gaps. For each issue give path:line, impact, concrete fix and regression check. CHANGES for failures or blocked verification. Do not edit.",
+    "scout": "Trace relevant symbols and dependencies once. Report path:line, contracts, failure modes, shared writes, applicable rules and focused checks for the planner. Read only.",
+    "planner": "Clarify unknowns from scout evidence first and surface remaining user decisions before slicing. Explain to the user (chat and HTML preview) in plain language with the IT term in parentheses when helpful; write subagent specs with exact IT terms, symbols, contracts, failure modes, acceptance and tests. Put execution logic first and keep rules concise. Follow the agent-link skill roadmap schema for parallel edits.",
+    "plan-reviewer": "Check scout coverage, clarity of goals/contracts, file ownership, dependency order, shared outputs, acceptance and integration tests. Validate parallel plans with agent-link roadmap.",
+    "coder": "Execute the assigned logic and steps first, keeping changes minimal and respecting listed constraints. Verify targeted symbols only. Report scope conflicts before editing other files. Run assigned checks.",
+    "tester": "Verify the real end-to-end path (not only mocks), plus failure and boundary cases. Report exact commands, outcomes and gaps per target. Do not edit source files.",
+    "git-manager": "Only commit/push when explicitly requested in the current turn. Confirm tester passed for the target files first (otherwise stop and report BLOCKED). Inspect git status/diff, exclude secrets and unrelated edits, group logical commits, and report hashes and unstaged files.",
 }
+
+
+def format_roadmap_assignment(task):
+    """Render a coder assignment in readable, logic-first order with rules last."""
+    lines = [
+        f"Edit only the listed files: {', '.join(task['files'])}",
+    ]
+    if task.get("after"):
+        lines.append(f"Depends on: {', '.join(task['after'])}")
+    for key, label in (
+        ("goal", "Goal"),
+        ("contracts", "Contracts"),
+        ("steps", "Steps"),
+        ("acceptance", "Acceptance"),
+        ("tests", "Tests"),
+        ("rules", "Constraints (rules)"),
+    ):
+        value = task.get(key)
+        if isinstance(value, str) and value.strip():
+            lines.append(f"{label}: {value.strip()}")
+    return "\n".join(lines)
 
 
 def checked_plan(path, repo_root):
@@ -984,7 +1007,7 @@ def cmd_send(args) -> None:
         tasks = checked_plan(args.roadmap, repo_root)
         if role not in tasks or args.no_reply or not _worker_matches_repo(peer, repo_root):
             die("--roadmap requires a matching tracked coder in this repo, --thread and a reply")
-        body = "Edit only the listed files.\n" + json.dumps(tasks[role], ensure_ascii=False) + "\n" + body
+        body = format_roadmap_assignment(tasks[role]) + ("\n" + body if body else "")
     try:
         ms.check_for_secrets_or_dumps(body, "assignment")
     except ms.ValidationError as exc:

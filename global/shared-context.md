@@ -168,24 +168,32 @@ only on explicit user instruction.
 ### Parallel implementation roadmap
 
 - For multi-file rollout, pass concise scout findings directly to the planner. Route focused
-  questions through the coordinator. Reuse findings and verify only relevant symbols.
+  questions through the coordinator so unknowns and user decisions are clarified before
+  planning. Reuse findings and verify only relevant symbols.
+- **Dual-audience wording:** for the user (chat and HTML `preview.html`), write in plain
+  language first with the IT/engineering term in parentheses when helpful. For subagents
+  (`roadmap.json` and code contracts), use exact IT/engineering terms: real symbol names,
+  types, input/output contracts, failure modes, and exact test commands.
 - The planner writes an ordered JSON array in the thread directory as `roadmap.json`.
   Each entry has a unique `role` such as `coder-api`, literal repo-relative write paths
   in `files`, earlier prerequisite roles in `after` (empty array for ready tasks), and
-  nonempty strings `rules`, `steps`, `acceptance`, `tests`. Include rule sources and
-  how to comply, exact symbols, contracts, commands and expected results in each entry.
-  Assign shared contracts, lockfiles and generated outputs to one owner. Order any
-  dependent reads or unavoidable shared writes. Include integration checks in the reply.
+  nonempty strings `steps`, `acceptance`, `tests`, `rules` (plus optional `goal` and
+  `contracts` strings when helpful). Put execution logic first and keep `rules` concise
+  (short mandatory constraints and rule sources). Assign shared contracts, lockfiles and
+  generated outputs to one owner. Order any dependent reads or unavoidable shared writes.
+  Include integration checks in the reply.
 - Run `agent-link roadmap <path>` before plan review. Require APPROVE for the same plan.
   The coordinator tracks completion. Dispatch independent ready roles asynchronously.
   For Herdr use `agent-link spawn -t <task> -r coder-api -n <task>-api` and
-  `agent-link send <task>-api -t <task> -r <path>`. Use distinct names.
+  `agent-link send <task>-api -t <task> -r <path>` (which renders the assignment in
+  readable logic-first order with `rules` last). Use distinct names.
   Collect Herdr replies with `wait`. Release dependent work only after prerequisites pass
   their checks and review. Start review and testing on isolated changes as they finish.
-- Coders follow their assignment and mandatory rules. Read targeted code, avoid repeat
-  scouting, preserve other edits and report missing scope before touching unowned files.
-  Revalidate and review ownership changes. Send only deltas for fixes. Verify combined
-  changes before declaring deployment readiness. Keep simple single-owner work direct.
+- Coders follow their assigned logic/steps first and respect listed constraints. Read
+  targeted code, avoid repeat scouting, preserve other edits and report missing scope
+  before touching unowned files. Revalidate and review ownership changes. Send only
+  deltas for fixes. Verify combined changes before declaring deployment readiness. Keep
+  simple single-owner work direct.
 
 ## 4. Persistent memory and structured replies
 
