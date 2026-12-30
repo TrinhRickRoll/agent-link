@@ -1,3 +1,7 @@
+---
+trigger: always_on
+---
+
 # Shared Context Protocol (all agent CLIs)
 
 Every agent CLI (Antigravity, Codex, Claude...) starts with an empty context. These rules
@@ -212,3 +216,9 @@ only on explicit user instruction.
 
 - Reference exact paths and line ranges, `git diff` / `git diff --staged`, or plan files
   instead of asking a worker to "look around the repo".
+
+## 6. Public GitHub repositories
+
+- Only the repository owner may update or push directly to a public GitHub repository.
+- Non-owners / visitors are **pull-only** on upstream: fork the repository first and propose
+  changes via pull request.

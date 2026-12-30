@@ -1,5 +1,10 @@
 # Project Rules
 
+## Public GitHub Repository Rule
+
+- While this repository is public, **only the repository owner** may edit or push directly to it.
+- Non-owners / visitors are **pull-only** on the upstream repository: **fork first** to make changes and submit a pull request instead of pushing or editing upstream directly.
+
 ## Project Map
 
 - `skills/agent-link/scripts/agent-link` is the Python CLI for Herdr workers, threads and memory.
